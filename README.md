@@ -1,5 +1,7 @@
 # TOLLA Pass
 
+[![test](https://github.com/tolla-network/pass/actions/workflows/test.yml/badge.svg)](https://github.com/tolla-network/pass/actions/workflows/test.yml)
+
 Pass is a local wallet for AI agents. It pays x402 APIs in USDG on Robinhood Chain, and it checks spend caps before it signs anything. The agent can spend inside the caps. It cannot raise them.
 
 Pass ships as one command, `tolla-pass`. It is a CLI for you and an MCP stdio server for your agent.
