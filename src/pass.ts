@@ -1,0 +1,222 @@
+// The wallet: balance, the x402 v2 payment flow (with the cap check before signing) and spend summaries.
+import { createPublicClient, erc20Abi, http, isAddress, type Hex } from "viem";
+import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
+import { CHAIN_ID, formatUsdg, parseUsdg, LANES_API, NETWORK, robinhood, rpcUrl, USDG, USDG_DOMAIN } from "./chain.js";
+import { checkCaps, PassError, totals24h } from "./caps.js";
+import { appendLedger, loadCaps, payments, unlockPass, type LedgerLine } from "./store.js";
+
+const MAX_VALIDITY_SECONDS = 300;
+export const BODY_LIMIT = 20_000;
+
+const TYPES = {
+  TransferWithAuthorization: [
+    { name: "from", type: "address" },
+    { name: "to", type: "address" },
+    { name: "value", type: "uint256" },
+    { name: "validAfter", type: "uint256" },
+    { name: "validBefore", type: "uint256" },
+    { name: "nonce", type: "bytes32" },
+  ],
+} as const;
+
+const b64encode = (s: string) => Buffer.from(s, "utf8").toString("base64");
+const b64decode = (s: string) => Buffer.from(s, "base64").toString("utf8");
+
+// Serialize cap check + sign + ledger write, so two parallel calls cannot both pass the same remaining budget.
+let queue: Promise<unknown> = Promise.resolve();
+function locked<T>(fn: () => Promise<T>): Promise<T> {
+  const run = queue.then(fn, fn);
+  queue = run.catch(() => undefined);
+  return run;
+}
+
+export function balanceOf(address: string): Promise<bigint> {
+  const client = createPublicClient({ chain: robinhood, transport: http(rpcUrl(), { timeout: 20_000 }) });
+  return client.readContract({ address: USDG, abi: erc20Abi, functionName: "balanceOf", args: [address as Hex] });
+}
+
+/** Only https, except plain http to this machine (local testing). */
+export function checkUrl(raw: string): URL {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new PassError("bad_url", `Not a URL: ${raw}`);
+  }
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && local)) throw new PassError("bad_url", "Only https:// URLs can be called (http:// only for localhost).");
+  return u;
+}
+
+type Requirement = { scheme: string; network: string; amount: string; asset: string; payTo: string; maxTimeoutSeconds?: number; extra?: any; [k: string]: unknown };
+
+/** Reads the 402: PAYMENT-REQUIRED header first, then the JSON body. */
+async function readPaymentRequired(res: Response): Promise<{ resource: any; accepts: Requirement[] }> {
+  let body: any = null;
+  const h = res.headers.get("payment-required");
+  if (h) {
+    try {
+      body = JSON.parse(b64decode(h));
+    } catch {
+      /* fall back to the body */
+    }
+  }
+  if (!body) body = await res.json().catch(() => null);
+  if (!body || !Array.isArray(body.accepts)) throw new PassError("not_x402", "The service answered 402 without x402 payment details. Nothing was signed.");
+  return { resource: body.resource ?? null, accepts: body.accepts };
+}
+
+function payable(r: Requirement): boolean {
+  return (
+    r?.scheme === "exact" &&
+    String(r.network).toLowerCase() === NETWORK &&
+    String(r.asset ?? "").toLowerCase() === USDG.toLowerCase() &&
+    /^\d{1,30}$/.test(String(r.amount)) &&
+    isAddress(String(r.payTo))
+  );
+}
+
+const randomNonce = (): Hex => ("0x" + Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex")) as Hex;
+
+export type CallInput = { url: string; method?: string; body?: string; json?: unknown; headers?: Record<string, string>; maxPrice?: string };
+export type CallResult = {
+  status: number;
+  contentType: string | null;
+  body: string;
+  truncated: boolean;
+  /** The payment Pass signed for this call. `outcome` says whether it moved: "rejected" and "not_charged" mean nothing settled. */
+  paid: null | { outcome: "paid" | "unconfirmed" | "rejected" | "not_charged"; amount: string; asset: "USDG"; network: string; payTo: string; payer: string; settlement: any; receipt: string | null; tx: string | null };
+};
+
+async function readBody(res: Response): Promise<{ body: string; truncated: boolean; contentType: string | null }> {
+  const contentType = res.headers.get("content-type");
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (contentType && !/json|text|xml|javascript|csv|yaml|html/i.test(contentType)) return { body: `[binary ${contentType}, ${buf.length} bytes]`, truncated: false, contentType };
+  const s = buf.toString("utf8");
+  return s.length > BODY_LIMIT ? { body: s.slice(0, BODY_LIMIT), truncated: true, contentType } : { body: s, truncated: false, contentType };
+}
+
+export class Pass {
+  readonly account: PrivateKeyAccount;
+  private constructor(account: PrivateKeyAccount) {
+    this.account = account;
+  }
+  static open(passphrase: string): Pass {
+    return new Pass(privateKeyToAccount(unlockPass(passphrase)));
+  }
+  get address() {
+    return this.account.address;
+  }
+
+  async balance(): Promise<string> {
+    return formatUsdg(await balanceOf(this.address));
+  }
+
+  async call(input: CallInput): Promise<CallResult> {
+    const u = checkUrl(input.url);
+    const caps = loadCaps();
+    // Refuse a host that is off the allow-list (or a malformed maxPrice) before sending anything.
+    checkCaps(caps, u.host.toLowerCase(), 0n, input.maxPrice);
+
+    const method = (input.method ?? (input.body !== undefined || input.json !== undefined ? "POST" : "GET")).toUpperCase();
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(input.headers ?? {})) {
+      if (/^(payment-signature|x-payment)$/i.test(k)) continue;
+      headers.set(k, String(v));
+    }
+    let body: string | undefined = input.body;
+    if (input.json !== undefined) {
+      body = JSON.stringify(input.json);
+      if (!headers.has("content-type")) headers.set("content-type", "application/json");
+    }
+    const init: RequestInit = { method, headers, body: method === "GET" || method === "HEAD" ? undefined : body, redirect: "manual", signal: AbortSignal.timeout(60_000) };
+
+    const first = await fetch(u, init);
+    if (first.status !== 402) return { status: first.status, ...(await readBody(first)), paid: null };
+
+    const pr = await readPaymentRequired(first);
+    const options = pr.accepts.filter(payable);
+    if (!options.length) {
+      const offered = [...new Set(pr.accepts.map((a) => `${a?.scheme ?? "?"} on ${a?.network ?? "?"} (${a?.asset ?? "?"})`))].join(", ");
+      throw new PassError("unsupported_payment", `This service asks for ${offered || "nothing Pass understands"}. Pass pays only the exact scheme in USDG on Robinhood Chain (${NETWORK}) in this release. Nothing was signed.`);
+    }
+    const req = options.reduce((a, b) => (BigInt(b.amount) < BigInt(a.amount) ? b : a));
+    const price = BigInt(req.amount);
+    const host = u.host.toLowerCase();
+    const resource = pr.resource ?? { url: u.toString() };
+
+    const signed = await locked(async () => {
+      checkCaps(loadCaps(), host, price, input.maxPrice);
+      const now = Math.floor(Date.now() / 1000);
+      const validAfter = BigInt(now - 60);
+      const validBefore = BigInt(now + Math.max(1, Math.min(Number(req.maxTimeoutSeconds) || 60, MAX_VALIDITY_SECONDS)));
+      const nonce = randomNonce();
+      const to = req.payTo as Hex;
+      const signature = await this.account.signTypedData({
+        domain: USDG_DOMAIN,
+        types: TYPES,
+        primaryType: "TransferWithAuthorization",
+        message: { from: this.address, to, value: price, validAfter, validBefore, nonce },
+      });
+      const authorization = { from: this.address, to, value: price.toString(), validAfter: validAfter.toString(), validBefore: validBefore.toString(), nonce };
+      // Counted from here on: whoever holds this signature can settle it until validBefore.
+      appendLedger({ id: nonce, time: new Date().toISOString(), host, url: u.toString(), amount: formatUsdg(price), payTo: to, status: "signed" });
+      return { nonce, header: b64encode(JSON.stringify({ x402Version: 2, accepted: req, resource, payload: { signature, authorization } })) };
+    });
+
+    const paidHeaders = new Headers(headers);
+    paidHeaders.set("PAYMENT-SIGNATURE", signed.header);
+    let res: Response;
+    try {
+      res = await fetch(u, { ...init, headers: paidHeaders, signal: AbortSignal.timeout(120_000) });
+    } catch (e: any) {
+      appendLedger({ id: signed.nonce, time: new Date().toISOString(), host, url: u.toString(), amount: formatUsdg(price), payTo: req.payTo, status: "error" });
+      throw new PassError("request_failed", `The paid request failed (${e?.message ?? e}). The signed payment (${formatUsdg(price)} USDG) still counts toward your caps until it expires.`);
+    }
+    let settlement: any = null;
+    const ph = res.headers.get("payment-response");
+    if (ph) {
+      try {
+        settlement = JSON.parse(b64decode(ph));
+      } catch {
+        settlement = { raw: ph };
+      }
+    }
+    const receipt = res.headers.get("tolla-receipt");
+    const tx = typeof settlement?.transaction === "string" ? settlement.transaction : null;
+    const status: LedgerLine["status"] = res.status === 402 ? "rejected" : res.ok && (settlement?.success !== false) ? (tx || receipt ? "paid" : "unconfirmed") : "unconfirmed";
+    appendLedger({ id: signed.nonce, time: new Date().toISOString(), host, url: u.toString(), amount: formatUsdg(price), payTo: req.payTo, status, httpStatus: res.status, tx, receipt });
+    return {
+      status: res.status,
+      ...(await readBody(res)),
+      // A TOLLA Booth says "TOLLA-CHARGED: 0" when the API failed and nothing settled (pay on success).
+      paid: { outcome: status !== "rejected" && res.headers.get("tolla-charged") === "0" ? "not_charged" : status, amount: formatUsdg(price), asset: "USDG", network: NETWORK, payTo: req.payTo, payer: this.address, settlement, receipt, tx },
+    };
+  }
+}
+
+export function spendSummary(recent = 20) {
+  const caps = loadCaps();
+  const t = totals24h();
+  const list = payments();
+  const left = parseUsdg(caps.perDay) - t.last24h;
+  return {
+    caps,
+    last24h: { total: formatUsdg(t.last24h), payments: t.count24h, byMerchant: Object.fromEntries([...t.byHost].map(([h, v]) => [h, formatUsdg(v)])) },
+    remaining24h: formatUsdg(left > 0n ? left : 0n),
+    recent: list.slice(-recent).reverse(),
+  };
+}
+
+export async function searchLanes(q: string, limit = 20) {
+  const url = `${LANES_API}?q=${encodeURIComponent(q)}`;
+  const res = await fetch(url, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(20_000) });
+  const j: any = await res.json().catch(() => null);
+  if (!res.ok || !Array.isArray(j?.lanes)) throw new PassError("lanes_unavailable", j?.message ?? `The lanes index answered ${res.status}.`);
+  return j.lanes.slice(0, limit).map((l: any) => {
+    const networks: string[] = Array.isArray(l.networks) ? l.networks : [];
+    return { url: l.url, name: l.name, priceUsd: l.priceUsd, networks, payers30d: l.payers30d, payableByPass: networks.some((n) => /robinhood/i.test(n)) };
+  });
+}
+
+export { CHAIN_ID };
