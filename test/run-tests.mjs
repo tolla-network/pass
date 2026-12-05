@@ -69,6 +69,20 @@ try {
   const base = await run(["call", `http://${A}/base?amt=1000`]);
   check("non-Robinhood requirement refused", base.code !== 0 && /unsupported_payment/.test(base.stderr) && state.signatures === sigs, base.stderr);
 
+  // malformed 402 offers: refused, nothing signed
+  for (const [path, code, what] of [
+    ["/badheader", "not_x402", "garbage PAYMENT-REQUIRED header, no body"],
+    ["/arrayheader", "not_x402", "header that decodes to an array"],
+    ["/v1", "unsupported_payment", "x402Version 1"],
+    ["/zero", "unsupported_payment", "amount 0"],
+    ["/zeropayto", "unsupported_payment", "payTo zero address"],
+    ["/flood", "not_x402", "40 payment options"],
+    ["/empty", "not_x402", "empty accepts"],
+  ]) {
+    const r = await run(["call", `http://${A}${path}`]);
+    check(`malformed 402 (${what}) refused, nothing signed`, r.code !== 0 && r.stderr.includes(code) && state.signatures === sigs, r.stderr);
+  }
+
   // perMerchant: host A has 0.02; cap 0.03
   await run(["caps", "set", "perMerchant", "0.03"]);
   const pm = await run(["call", `http://${A}/price?amt=20000`]);

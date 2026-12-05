@@ -50,20 +50,47 @@ export function checkUrl(raw: string): URL {
 
 type Requirement = { scheme: string; network: string; amount: string; asset: string; payTo: string; maxTimeoutSeconds?: number; extra?: any; [k: string]: unknown };
 
-/** Reads the 402: PAYMENT-REQUIRED header first, then the JSON body. */
-async function readPaymentRequired(res: Response): Promise<{ resource: any; accepts: Requirement[] }> {
-  let body: any = null;
-  const h = res.headers.get("payment-required");
-  if (h) {
-    try {
-      body = JSON.parse(b64decode(h));
-    } catch {
-      /* fall back to the body */
-    }
+const MAX_HEADER_BYTES = 16_384;
+const MAX_ACCEPTS = 32;
+const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+
+/** Decodes a base64 JSON object, or returns null. Rejects anything that is not strict base64 or not an object. */
+function decodeJsonHeader(h: string): Record<string, unknown> | null {
+  const t = h.trim();
+  if (!t || t.length > MAX_HEADER_BYTES || !/^[A-Za-z0-9+/_-]+={0,2}$/.test(t)) return null;
+  try {
+    const v = JSON.parse(b64decode(t));
+    return v && typeof v === "object" && !Array.isArray(v) ? v : null;
+  } catch {
+    return null;
   }
-  if (!body) body = await res.json().catch(() => null);
-  if (!body || !Array.isArray(body.accepts)) throw new PassError("not_x402", "The service answered 402 without x402 payment details. Nothing was signed.");
-  return { resource: body.resource ?? null, accepts: body.accepts };
+}
+
+/**
+ * Reads the 402: PAYMENT-REQUIRED header first, then the JSON body. A malformed header is not trusted:
+ * Pass falls back to the body, and refuses (signing nothing) when neither holds a valid x402 v2 offer.
+ */
+async function readPaymentRequired(res: Response): Promise<{ resource: any; accepts: Requirement[] }> {
+  const h = res.headers.get("payment-required");
+  let body: any = h ? decodeJsonHeader(h) : null;
+  const headerBad = h !== null && !body;
+  if (!body) {
+    const j = await res.json().catch(() => null);
+    body = j && typeof j === "object" && !Array.isArray(j) ? j : null;
+  }
+  const nothing = "Nothing was signed.";
+  if (!body || !Array.isArray(body.accepts)) {
+    throw new PassError("not_x402", headerBad ? `The service sent a malformed PAYMENT-REQUIRED header and no usable x402 body. ${nothing}` : `The service answered 402 without x402 payment details. ${nothing}`);
+  }
+  if (body.x402Version !== undefined && body.x402Version !== 2) {
+    throw new PassError("unsupported_payment", `The service speaks x402 version ${String(body.x402Version).slice(0, 20)}. Pass pays x402 version 2 only. ${nothing}`);
+  }
+  if (body.accepts.length === 0 || body.accepts.length > MAX_ACCEPTS) {
+    throw new PassError("not_x402", `The service offered ${body.accepts.length} payment options (Pass reads 1 to ${MAX_ACCEPTS}). ${nothing}`);
+  }
+  const accepts = body.accepts.filter((a: unknown) => a && typeof a === "object" && !Array.isArray(a)) as Requirement[];
+  const resource = body.resource && typeof body.resource === "object" && !Array.isArray(body.resource) ? body.resource : null;
+  return { resource, accepts };
 }
 
 function payable(r: Requirement): boolean {
@@ -72,7 +99,9 @@ function payable(r: Requirement): boolean {
     String(r.network).toLowerCase() === NETWORK &&
     String(r.asset ?? "").toLowerCase() === USDG.toLowerCase() &&
     /^\d{1,30}$/.test(String(r.amount)) &&
-    isAddress(String(r.payTo))
+    BigInt(String(r.amount)) > 0n &&
+    isAddress(String(r.payTo)) &&
+    String(r.payTo).toLowerCase() !== ZERO_ADDRESS
   );
 }
 

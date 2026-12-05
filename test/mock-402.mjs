@@ -36,9 +36,26 @@ export function startMock() {
     const sig = req.headers["payment-signature"];
     if (!sig) {
       const headers = { "content-type": "application/json" };
-      if (u.pathname !== "/bodyonly") headers["PAYMENT-REQUIRED"] = b64(required);
+      // Malformed offers: Pass must refuse all of these without signing.
+      if (u.pathname === "/badheader") {
+        res.writeHead(402, { ...headers, "PAYMENT-REQUIRED": "%%not-base64%%" });
+        return res.end("not json");
+      }
+      if (u.pathname === "/arrayheader") {
+        res.writeHead(402, { ...headers, "PAYMENT-REQUIRED": b64([required]) });
+        return res.end("");
+      }
+      const bad = {
+        "/v1": { ...required, x402Version: 1 },
+        "/zero": { ...required, accepts: [{ ...accepts[0], amount: "0" }] },
+        "/zeropayto": { ...required, accepts: [{ ...accepts[0], payTo: "0x0000000000000000000000000000000000000000" }] },
+        "/flood": { ...required, accepts: Array.from({ length: 40 }, () => accepts[0]) },
+        "/empty": { ...required, accepts: [] },
+      }[u.pathname];
+      const offer = bad ?? required;
+      if (u.pathname !== "/bodyonly") headers["PAYMENT-REQUIRED"] = b64(offer);
       res.writeHead(402, headers);
-      return res.end(JSON.stringify(required));
+      return res.end(JSON.stringify(offer));
     }
     state.signatures++;
     try {

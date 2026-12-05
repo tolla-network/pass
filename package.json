@@ -1,6 +1,6 @@
 {
   "name": "tolla-pass",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "TOLLA Pass: a local agent wallet that pays x402 APIs in USDG on Robinhood Chain, inside spend caps the agent cannot raise. CLI and MCP stdio server.",
   "type": "module",
   "bin": {

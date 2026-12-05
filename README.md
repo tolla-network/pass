@@ -6,7 +6,7 @@ Pass ships as one command, `tolla-pass`. It is a CLI for you and an MCP stdio se
 
 ## Status and limits (read this first)
 
-- **Beta, version 0.1.1.** Not published to npm. You install it from this repository.
+- **Beta, version 0.1.2.** Not published to npm. You install it from this repository.
 - **Robinhood Chain and USDG only.** Pass pays the x402 v2 `exact` scheme on `eip155:4663` with USDG (`0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168`). It refuses any other network, asset or scheme, and signs nothing for them. Most lanes in the public x402 index are on other networks, so Pass cannot pay them yet.
 - **Real payments proven.** The first funded toll (0.01 USDG to a TOLLA Booth) settled on Robinhood Chain on 2 Nov 2026: tx `0xb577f4f9ac7c43135e20c76a3b922fe29d3ff187019ca559f719a529d48c5b84`. Still beta: fund a Pass with small amounts.
 - Pass does not pay gas. The merchant's facilitator submits the transfer. You only need USDG.
