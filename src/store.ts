@@ -117,7 +117,10 @@ export type LedgerLine = {
   url: string;
   amount: string; // USDG, decimal
   payTo: string;
-  status: "signed" | "paid" | "unconfirmed" | "rejected" | "error";
+  // "released": the authorization expired and the chain says it was never used, so it can never move funds.
+  // "settled": the chain says it was used. Both are written by reconcile() and are final.
+  status: "signed" | "paid" | "unconfirmed" | "rejected" | "error" | "released" | "settled";
+  validBefore?: string; // unix seconds; after this the signature can no longer be settled
   httpStatus?: number;
   tx?: string | null;
   receipt?: string | null;
@@ -142,7 +145,7 @@ export function appendLedger(e: LedgerLine) {
   appendFileSync(ledgerFile(), JSON.stringify(e) + "\n", { mode: 0o600 });
 }
 
-/** One entry per payment (latest status wins). Every signed payment counts toward the caps, whatever happened after. */
+/** One entry per payment (latest status wins). A signed payment counts toward the caps until reconcile() proves on-chain that it expired unused. */
 export function payments(lines = readLedger()): LedgerLine[] {
   const byId = new Map<string, LedgerLine>();
   for (const l of lines) {

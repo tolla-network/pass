@@ -1,7 +1,8 @@
 // End-to-end tests against dist/cli.js with a throwaway TOLLA_HOME and the local mock merchant.
 // Run: node build.mjs && node test/run-tests.mjs   (balance test needs TOLLA_RPC_URL or the public RPC)
 import { execFile } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -117,6 +118,25 @@ try {
   check("spend: 24h total 0.051 over 5 payments", sp.last24h.total === "0.051" && sp.last24h.payments === 5, JSON.stringify(sp.last24h));
   const ledger = readFileSync(join(HOME, "ledger.jsonl"), "utf8");
   check("ledger never contains the key or the signature", !ledger.includes("signature") && !ledger.includes(kf.ciphertext));
+  check("signed lines record validBefore", ledger.split("\n").filter((l) => l.includes('"signed"')).every((l) => /"validBefore":"\d+"/.test(l)));
+
+  // reconcile: expired payments the chain says were never used stop counting
+  const nonce = () => "0x" + randomBytes(32).toString("hex");
+  const old = Math.floor(Date.now() / 1000) - 600;
+  const unused = nonce(), used = nonce(), fresh = nonce();
+  const line = (id, amount, validBefore, status = "unconfirmed") => JSON.stringify({ id, time: new Date((old - 60) * 1000).toISOString(), host: A, url: `http://${A}/x`, amount, payTo: PAY_TO, status, validBefore: String(validBefore) }) + "\n";
+  appendFileSync(join(HOME, "ledger.jsonl"), line(unused, "0.01", old) + line(used, "0.000001", old) + line(fresh, "0.000002", Math.floor(Date.now() / 1000) + 300, "signed"));
+  state.settledNonces.add(used);
+  const dead = JSON.parse((await run(["spend"], { TOLLA_RPC_URL: "http://127.0.0.1:9/" })).stdout);
+  check("reconcile fails closed: RPC down, nothing released", dead.last24h.total === "0.061003", dead.last24h.total);
+  const rec = JSON.parse((await run(["spend"], { TOLLA_RPC_URL: `http://${A}/rpc` })).stdout);
+  check("reconcile: unused expired 0.01 released, used + unexpired still count", rec.last24h.total === "0.051003" && rec.last24h.payments === 7, JSON.stringify(rec.last24h));
+  const st = Object.fromEntries(rec.recent.map((p) => [p.id, p.status]));
+  check("reconcile marks released / settled, leaves the unexpired one", st[unused] === "released" && st[used] === "settled" && st[fresh] === "signed", JSON.stringify([st[unused], st[used], st[fresh]]));
+  const calls = state.rpcCalls;
+  await run(["spend"], { TOLLA_RPC_URL: `http://${A}/rpc` });
+  check("reconcile checks each payment once", state.rpcCalls === calls, `${state.rpcCalls - calls} extra calls`);
+
   check("merchant saw no invalid signatures", state.failures.length === 0, state.failures.join("; "));
 
   // balance against Robinhood Chain

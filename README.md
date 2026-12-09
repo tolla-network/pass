@@ -8,7 +8,7 @@ Pass ships as one command, `tolla-pass`. It is a CLI for you and an MCP stdio se
 
 ## Status and limits (read this first)
 
-- **Beta, version 0.1.2.** Not published to npm. You install it from this repository.
+- **Beta, version 0.1.3.** Not published to npm. You install it from this repository.
 - **Robinhood Chain and USDG only.** Pass pays the x402 v2 `exact` scheme on `eip155:4663` with USDG (`0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168`). It refuses any other network, asset or scheme, and signs nothing for them. Most lanes in the public x402 index are on other networks, so Pass cannot pay them yet.
 - **Real payments proven.** The first funded toll (0.01 USDG to a TOLLA Booth) settled on Robinhood Chain on 2 Nov 2026: tx `0xb577f4f9ac7c43135e20c76a3b922fe29d3ff187019ca559f719a529d48c5b84`. Still beta: fund a Pass with small amounts.
 - Pass does not pay gas. The merchant's facilitator submits the transfer. You only need USDG.
@@ -56,7 +56,18 @@ Amounts are in USDG. Before Pass signs, it refuses the call (and signs nothing) 
 | `perMerchant` | the last 24 hours paid to this host plus this price would go above it |
 | `allow` | the host is not on the list (`"*"` allows every host; `"*.example.com"` allows a domain) |
 
-The 24 hours are a rolling window, not a calendar day. Every payment counts from the moment Pass signs it, even if the call then fails. A signed authorization can be settled until it expires (at most 5 minutes), so Pass assumes it was.
+The 24 hours are a rolling window, not a calendar day. Every payment counts from the moment Pass signs it, even if the call then fails, because a signed authorization can be settled until it expires (at most 5 minutes).
+
+### Failed calls give the room back
+
+After a signature expires, Pass checks the chain instead of guessing. It calls USDG's EIP-3009 `authorizationState(payer, nonce)` on Robinhood Chain:
+
+- `false`: the authorization was never used, and it can never be used now. The payment is marked `released` in the ledger and stops counting toward `perDay` and `perMerchant`.
+- `true`: it moved. The payment is marked `settled` and keeps counting.
+
+This runs before each `call` and on `spend`, only for expired payments of the last 24 hours, and each payment is checked once. It waits 60 seconds past expiry so a settlement sent at the last second lands first. If the chain cannot be read, nothing is released.
+
+A merchant that settles only when the API succeeds (pay on success) never uses the authorization of a failed call, so that money is back in the agent's budget a few minutes later.
 
 Change caps with the CLI. Only you run this, never the agent:
 
@@ -141,6 +152,7 @@ Tools:
 | MCP tools (no tool edits caps) | `src/mcp.ts` |
 | CLI commands | `src/cli.ts` |
 | Spend ledger | `src/store.ts` |
+| Releasing expired, unused payments (`authorizationState`) | `src/pass.ts` (`reconcile`) |
 
 ## Tests
 

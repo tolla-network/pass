@@ -19,9 +19,24 @@ const TYPES = {
 const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64");
 
 export function startMock() {
-  const state = { signatures: 0, verified: [], failures: [] };
+  const state = { signatures: 0, verified: [], failures: [], settledNonces: new Set(), rpcCalls: 0 };
   const server = createServer(async (req, res) => {
     const u = new URL(req.url, "http://x");
+    // A tiny JSON-RPC node: answers USDG authorizationState(address,bytes32) from state.settledNonces.
+    if (u.pathname === "/rpc" && req.method === "POST") {
+      let raw = "";
+      for await (const c of req) raw += c;
+      const one = (m) => {
+        state.rpcCalls++;
+        const data = String(m?.params?.[0]?.data ?? "").toLowerCase();
+        if (m?.method !== "eth_call" || !data.startsWith("0xe94a0102")) return { jsonrpc: "2.0", id: m?.id, error: { code: -32601, message: "unsupported" } };
+        const nonce = "0x" + data.slice(10 + 64, 10 + 128);
+        return { jsonrpc: "2.0", id: m.id, result: "0x" + (state.settledNonces.has(nonce) ? "1" : "0").padStart(64, "0") };
+      };
+      const msg = JSON.parse(raw);
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify(Array.isArray(msg) ? msg.map(one) : one(msg)));
+    }
     if (u.pathname === "/free") {
       res.writeHead(200, { "content-type": "application/json" });
       return res.end(JSON.stringify({ ok: true, free: true }));

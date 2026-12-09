@@ -11,7 +11,7 @@ export class PassError extends Error {
   }
 }
 
-const DAY_MS = 24 * 60 * 60 * 1000;
+export const DAY_MS = 24 * 60 * 60 * 1000;
 
 export function hostAllowed(host: string, allow: string[]): boolean {
   const h = host.toLowerCase();
@@ -25,7 +25,7 @@ export function totals24h(now = Date.now(), list: LedgerLine[] = payments()): To
   let last24h = 0n;
   let count24h = 0;
   for (const p of list) {
-    if (now - Date.parse(p.time) > DAY_MS) continue;
+    if (now - Date.parse(p.time) > DAY_MS || p.status === "released") continue;
     const v = parseUsdg(p.amount);
     last24h += v;
     count24h++;

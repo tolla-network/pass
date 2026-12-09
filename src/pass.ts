@@ -2,8 +2,8 @@
 import { createPublicClient, erc20Abi, http, isAddress, type Hex } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { CHAIN_ID, formatUsdg, parseUsdg, LANES_API, NETWORK, robinhood, rpcUrl, USDG, USDG_DOMAIN } from "./chain.js";
-import { checkCaps, PassError, totals24h } from "./caps.js";
-import { appendLedger, loadCaps, payments, unlockPass, type LedgerLine } from "./store.js";
+import { checkCaps, DAY_MS, PassError, totals24h } from "./caps.js";
+import { appendLedger, loadCaps, passAddress, payments, unlockPass, type LedgerLine } from "./store.js";
 
 const MAX_VALIDITY_SECONDS = 300;
 export const BODY_LIMIT = 20_000;
@@ -143,6 +143,8 @@ export class Pass {
 
   async call(input: CallInput): Promise<CallResult> {
     const u = checkUrl(input.url);
+    // Give back cap room for expired payments the chain says never moved. Best effort: on an RPC error they keep counting.
+    await reconcile(this.address).catch(() => undefined);
     const caps = loadCaps();
     // Refuse a host that is off the allow-list (or a malformed maxPrice) before sending anything.
     checkCaps(caps, u.host.toLowerCase(), 0n, input.maxPrice);
@@ -189,7 +191,7 @@ export class Pass {
       });
       const authorization = { from: this.address, to, value: price.toString(), validAfter: validAfter.toString(), validBefore: validBefore.toString(), nonce };
       // Counted from here on: whoever holds this signature can settle it until validBefore.
-      appendLedger({ id: nonce, time: new Date().toISOString(), host, url: u.toString(), amount: formatUsdg(price), payTo: to, status: "signed" });
+      appendLedger({ id: nonce, time: new Date().toISOString(), host, url: u.toString(), amount: formatUsdg(price), payTo: to, status: "signed", validBefore: validBefore.toString() });
       return { nonce, header: b64encode(JSON.stringify({ x402Version: 2, accepted: req, resource, payload: { signature, authorization } })) };
     });
 
@@ -200,7 +202,7 @@ export class Pass {
       res = await fetch(u, { ...init, headers: paidHeaders, signal: AbortSignal.timeout(120_000) });
     } catch (e: any) {
       appendLedger({ id: signed.nonce, time: new Date().toISOString(), host, url: u.toString(), amount: formatUsdg(price), payTo: req.payTo, status: "error" });
-      throw new PassError("request_failed", `The paid request failed (${e?.message ?? e}). The signed payment (${formatUsdg(price)} USDG) still counts toward your caps until it expires.`);
+      throw new PassError("request_failed", `The paid request failed (${e?.message ?? e}). The signed payment (${formatUsdg(price)} USDG) still counts toward your caps until it expires and Pass sees on-chain that it was never settled.`);
     }
     let settlement: any = null;
     const ph = res.headers.get("payment-response");
@@ -224,7 +226,49 @@ export class Pass {
   }
 }
 
-export function spendSummary(recent = 20) {
+const AUTHORIZATION_STATE_ABI = [
+  { type: "function", name: "authorizationState", stateMutability: "view", inputs: [{ name: "authorizer", type: "address" }, { name: "nonce", type: "bytes32" }], outputs: [{ type: "bool" }] },
+] as const;
+// Wait this long past validBefore before asking, so a settlement sent at the last second has landed.
+const EXPIRY_GRACE_MS = 60_000;
+const RECONCILE_BATCH = 25;
+
+/** When a payment's signature stops being valid. Lines written before 0.1.3 have no validBefore: assume the longest window. */
+function expiresAt(p: LedgerLine): number {
+  if (p.validBefore && /^\d+$/.test(p.validBefore)) return Number(p.validBefore) * 1000;
+  return Date.parse(p.time) + (MAX_VALIDITY_SECONDS + 60) * 1000;
+}
+
+/**
+ * Checks expired payments of the last 24 hours against USDG's EIP-3009 `authorizationState(payer, nonce)`.
+ * false after expiry: the signature can never be settled, so the payment is marked "released" and stops counting
+ * toward the caps. true: marked "settled". A payment with a settlement tx from the merchant is not checked.
+ * Fails closed: if the chain cannot be read, nothing is released.
+ */
+export async function reconcile(payer: string | null = passAddress(), now = Date.now()): Promise<{ checked: number; released: string[]; settled: string[] }> {
+  const out = { checked: 0, released: [] as string[], settled: [] as string[] };
+  if (!payer || !isAddress(payer)) return out;
+  const due = payments()
+    .filter((p) => p.status !== "released" && p.status !== "settled" && !(p.status === "paid" && p.tx))
+    .filter((p) => now - Date.parse(p.time) <= DAY_MS && expiresAt(p) + EXPIRY_GRACE_MS < now && /^0x[0-9a-fA-F]{64}$/.test(p.id))
+    .slice(0, RECONCILE_BATCH);
+  if (!due.length) return out;
+  const client = createPublicClient({ chain: robinhood, transport: http(rpcUrl(), { timeout: 15_000, retryCount: 1 }) });
+  const used = await Promise.all(
+    due.map((p) => client.readContract({ address: USDG, abi: AUTHORIZATION_STATE_ABI, functionName: "authorizationState", args: [payer as Hex, p.id as Hex] })),
+  );
+  const time = new Date(now).toISOString();
+  due.forEach((p, i) => {
+    out.checked++;
+    const status = used[i] ? "settled" : "released";
+    appendLedger({ id: p.id, time, host: p.host, url: p.url, amount: p.amount, payTo: p.payTo, status });
+    (used[i] ? out.settled : out.released).push(p.id);
+  });
+  return out;
+}
+
+export async function spendSummary(recent = 20) {
+  await reconcile().catch(() => undefined);
   const caps = loadCaps();
   const t = totals24h();
   const list = payments();

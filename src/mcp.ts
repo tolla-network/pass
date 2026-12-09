@@ -40,7 +40,7 @@ export async function runMcp() {
     },
     async () => {
       try {
-        const s = spendSummary(0);
+        const s = await spendSummary(0);
         let balance: string | null = null;
         let balanceError: string | undefined;
         try {
@@ -104,7 +104,7 @@ export async function runMcp() {
     },
     async ({ limit }) => {
       try {
-        return text(spendSummary(limit ?? 20));
+        return text(await spendSummary(limit ?? 20));
       } catch (e) {
         return failure(e);
       }

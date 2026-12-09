@@ -16,7 +16,8 @@ const HELP = `tolla-pass ${VERSION}: an agent wallet for x402 tolls in USDG on R
   caps set <key> <value>         key: perCall | perDay | perMerchant (USDG)
   allow add <host>               allow a merchant host ("*" allows all, "*.example.com" a domain)
   allow remove <host>
-  spend                          last 24h totals and the last 20 ledger lines
+  spend                          last 24h totals and the last 20 ledger lines (expired payments the
+                                 chain shows were never settled stop counting toward the caps)
   call <url> [--method POST] [--data '{}'] [--header 'k: v'] [--max-price 0.01]
   mcp                            start the MCP stdio server
 
@@ -127,7 +128,7 @@ async function main() {
       return json(caps);
     }
     case "spend":
-      return json(spendSummary(20));
+      return json(await spendSummary(20));
     case "call": {
       const url = sub;
       if (!url) die("Usage: tolla-pass call <url> [--method POST] [--data '{}'] [--max-price 0.01]");
