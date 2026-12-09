@@ -151,6 +151,12 @@ TOLLA_RPC_URL=https://rpc.mainnet.chain.robinhood.com node test/run-tests.mjs
 
 The tests use a temporary `TOLLA_HOME` and a local mock merchant (`test/mock-402.mjs`). The mock recovers the EIP-712 signer and checks value, payee and the time window. The balance test reads the chain through `TOLLA_RPC_URL`.
 
+## Project
+
+Pass is part of TOLLA Network, the toll network for AI agents: https://tolla.network
+
+The project token is $TOLLA on Robinhood Chain (chain ID 4663): `0x85ca84ab6a7312fdc6ad7dc5a853c2fff9f06272`. The official list is at https://tolla.network/.well-known/tolla.json. Pass itself never uses the token: it pays only in USDG.
+
 ## License
 
 MIT
